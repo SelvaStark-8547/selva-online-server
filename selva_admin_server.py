@@ -80,6 +80,22 @@ def udp_relay_loop():
         except Exception:
             pass
 
+def recv_exact(conn, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+def ws_send_ctrl(conn, opcode, payload=b""):
+    n = len(payload)
+    if n > 125:
+        payload = payload[:125]
+        n = 125
+    conn.sendall(bytes([0x80 | opcode, n]) + payload)
+
 def ws_send_frame(conn, payload):
     n = len(payload)
     if n < 126:
@@ -89,30 +105,32 @@ def ws_send_frame(conn, payload):
     conn.sendall(hdr + payload)
 
 def ws_recv_frame(conn):
-    b1 = conn.recv(2)
-    if len(b1) < 2:
+    b1 = recv_exact(conn, 2)
+    if b1 is None:
         return None
     op = b1[0] & 0x0F
-    if op == 8:
-        return None
     masked = (b1[1] & 0x80) != 0
     ln = b1[1] & 0x7F
     if ln == 126:
-        ext = conn.recv(2)
-        if len(ext) < 2: return None
+        ext = recv_exact(conn, 2)
+        if ext is None: return None
         ln = struct.unpack("!H", ext)[0]
     elif ln == 127:
         return None
-    mask = conn.recv(4) if masked else b"\x00\x00\x00\x00"
-    data = bytearray()
-    while len(data) < ln:
-        chunk = conn.recv(ln - len(data))
-        if not chunk: return None
-        data.extend(chunk)
-    if masked:
+    mask = recv_exact(conn, 4) if masked else b"\x00\x00\x00\x00"
+    if mask is None:
+        return None
+    raw = recv_exact(conn, ln) if ln > 0 else b""
+    if raw is None:
+        return None
+    if masked and ln > 0:
+        data = bytearray(raw)
         for i in range(ln):
             data[i] ^= mask[i % 4]
-    return bytes(data)
+        raw = bytes(data)
+    if op == 8:
+        return None
+    return (op, raw)
 
 HTML_PAGE = """<!doctype html>
 <html>
@@ -227,15 +245,27 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Sec-WebSocket-Accept", acc)
             self.end_headers()
             ws_lock = threading.Lock()
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
             def ws_send(pkt):
                 with ws_lock:
                     ws_send_frame(self.connection, pkt)
             try:
                 while True:
-                    frame = ws_recv_frame(self.connection)
-                    if frame is None:
+                    res = ws_recv_frame(self.connection)
+                    if res is None:
                         break
-                    relay_dispatch(frame, self.connection, ws_send)
+                    op, frame = res
+                    if op == 9: # PING -> PONG
+                        with ws_lock:
+                            ws_send_ctrl(self.connection, 10, frame)
+                        continue
+                    if op == 10: # PONG
+                        continue
+                    if frame:
+                        relay_dispatch(frame, self.connection, ws_send)
             except Exception:
                 pass
             return
