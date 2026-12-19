@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: selva-online-server
+    runtime: python
+    plan: free
+    buildCommand: ""
+    startCommand: python3 selva_admin_server.py
